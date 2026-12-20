@@ -3,6 +3,7 @@ const compression = require("compression");
 const http = require("http");
 const path = require("path");
 const crypto = require("crypto");
+const { createRelay } = require("./relay");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const app = express();
@@ -10,6 +11,7 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 64 * 1024, perMessageDeflate: false });
 const rooms = new Map();
 const MAX_SHARERS_PER_ROOM = 3;
+const httpsRelay = createRelay({ rooms, send });
 
 app.disable("x-powered-by");
 app.use(compression());
@@ -21,7 +23,7 @@ app.use((_req, res, next) => {
   next();
 });
 app.use(express.static(path.join(__dirname, "public"), { maxAge: 0, setHeaders(res, filePath) { if (/\.(html|js|css)$/.test(filePath)) res.setHeader("Cache-Control", "no-cache"); } }));
-app.get("/healthz", (_req, res) => res.json({ ok: true, maxSimultaneousShares: MAX_SHARERS_PER_ROOM }));
+app.get("/healthz", (_req, res) => res.json({ ok: true, maxSimultaneousShares: MAX_SHARERS_PER_ROOM, httpsRelay: true }));
 app.get("/rtc-config", (_req, res) => {
   const iceServers = [
     // STUN de provedores distintos: amplia as opções de descoberta de rota
@@ -37,7 +39,7 @@ app.get("/rtc-config", (_req, res) => {
     iceServers.push({ urls: process.env.TURN_URL.split(",").map(value => value.trim()), username: process.env.TURN_USERNAME, credential: process.env.TURN_CREDENTIAL });
   }
   res.setHeader("Cache-Control", "no-store");
-  res.json({ iceServers });
+  res.json({ iceServers, httpsRelay: true });
 });
 
 function send(ws, payload) {
@@ -71,9 +73,9 @@ function relay(room, ws, data) {
   if (!members) return;
   if (data.to) {
     const target = members.get(data.to);
-    if (target) send(target, { ...data, from: ws.id });
+    if (target) send(target, { ...data, from: ws.id, fromRole: ws.role });
   } else {
-    for (const peer of members.values()) if (peer.id !== ws.id) send(peer, { ...data, from: ws.id });
+    for (const peer of members.values()) if (peer.id !== ws.id) send(peer, { ...data, from: ws.id, fromRole: ws.role });
   }
 }
 
@@ -109,6 +111,7 @@ wss.on("connection", ws => {
         if (oldRoom === room) continue;
         const previous = oldMembers.get(ws.id);
         if (!previous) continue;
+        httpsRelay.cleanup(previous);
         oldMembers.delete(ws.id);
         previous.room = null;
         previous.close(4001, "Participant moved to another room");
@@ -120,14 +123,14 @@ wss.on("connection", ws => {
       const members = membersFor(room);
       const previous = members.get(ws.id);
       const reconnectedPage = Boolean(previous && previous.instanceId !== ws.instanceId);
-      if (previous) {
-        previous.room = null;
-        previous.close(4001, "Participant reconnected");
-      }
       const activeSharers = [...members.values()].filter(p => p.id !== ws.id && p.role === "host").length;
       if (role === "host" && activeSharers >= MAX_SHARERS_PER_ROOM) {
-        if (!members.size) rooms.delete(room);
         return send(ws, { type: "error", code: "SHARE_LIMIT", message: "Esta sala já tem 3 compartilhamentos ativos. Para compartilhar, aguarde alguém encerrar a transmissão." });
+      }
+      if (previous) {
+        httpsRelay.cleanup(previous);
+        previous.room = null;
+        previous.close(4001, "Participant reconnected");
       }
 
       ws.room = room;
@@ -152,10 +155,12 @@ wss.on("connection", ws => {
       return;
     }
 
-    if (ws.room && ["offer", "answer", "ice", "host-stopped", "ice-restart-request", "peer-reset"].includes(data.type)) relay(ws.room, ws, data);
+    if (httpsRelay.handle(ws, data)) return;
+    if (ws.room && rooms.get(ws.room)?.get(ws.id) === ws && ["offer", "answer", "ice", "host-stopped", "ice-restart-request", "peer-reset"].includes(data.type)) relay(ws.room, ws, data);
   });
 
   ws.on("close", () => {
+    httpsRelay.cleanup(ws);
     if (!ws.room) return;
     const room = ws.room;
     const members = rooms.get(room);
@@ -213,3 +218,4 @@ process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
 const port = process.env.PORT || 3000;
 server.listen(port, "0.0.0.0", () => console.log("ShareRoom online na porta " + port));
+

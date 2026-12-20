@@ -1,0 +1,5 @@
+.stream-tile.https-relay { position: relative; }
+.stream-tile.https-relay video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.stream-tile.https-relay .relay-picture { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #050609; max-height: 68vh; }
+.stream-grid.has-primary .stream-tile.is-primary.https-relay .relay-picture { max-height: min(72vh, 760px); }
+.stream-tile.https-relay.mobile-expanded .relay-picture { flex: 1; min-height: 0; width: 100%; height: auto; max-height: 90vh; object-fit: contain; }
